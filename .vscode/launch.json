@@ -1,0 +1,30 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Care Dispatch",
+      "request": "launch",
+      "type": "dart",
+      "args": [
+        "--dart-define-from-file=firebase.env.json"
+      ]
+    },
+    {
+      "name": "Care Dispatch - Real Firebase",
+      "request": "launch",
+      "type": "dart",
+      "args": [
+        "--dart-define-from-file=firebase.env.json"
+      ]
+    },
+    {
+      "name": "Care Dispatch - Emulator",
+      "request": "launch",
+      "type": "dart",
+      "args": [
+        "--dart-define-from-file=firebase.env.json",
+        "--dart-define=USE_FIREBASE_EMULATORS=true"
+      ]
+    }
+  ]
+}

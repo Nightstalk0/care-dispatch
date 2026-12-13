@@ -1,0 +1,276 @@
+rules_version = '2';
+
+// Care Dispatch: role-based access control.
+// Roles live in users/{uid}.role: admin | dispatcher | driver | pending.
+// Everything not explicitly allowed below is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Identity helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // email_verified comes from the ID token. The app force-refreshes the token
+    // right after the user verifies their email (AuthController._onUser).
+    function verified() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+
+    function profilePath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasProfile() {
+      return exists(profilePath(request.auth.uid));
+    }
+
+    function profile() {
+      return get(profilePath(request.auth.uid)).data;
+    }
+
+    // 'none' for unverified, profile-less or deactivated users.
+    function role() {
+      return verified() && hasProfile() && profile().get('active', true) == true
+        ? profile().role
+        : 'none';
+    }
+
+    function isAdmin() {
+      return role() == 'admin';
+    }
+
+    function isStaff() {
+      return role() in ['admin', 'dispatcher'];
+    }
+
+    function isDriver() {
+      return role() == 'driver';
+    }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // ---------- users ----------
+    match /users/{uid} {
+      allow read: if verified() && (request.auth.uid == uid || isStaff());
+
+      // Self-registration can only ever create a 'pending' profile.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'displayName', 'role', 'createdAt'])
+        && request.resource.data.role == 'pending'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if verified() && (
+        // Users may edit their own name and shift flag, never their role.
+        (request.auth.uid == uid
+          && onlyChanges(['displayName', 'onShift'])
+          && request.resource.data.get('onShift', false) is bool)
+        // Admins manage everyone else (not themselves).
+        || (isAdmin()
+          && request.auth.uid != uid
+          && onlyChanges(['role', 'active', 'displayName', 'onShift'])
+          && request.resource.data.role in ['admin', 'dispatcher', 'driver', 'pending'])
+      );
+
+      allow delete: if false;
+    }
+
+    // ---------- dispatches ----------
+    match /dispatches/{dispatchId} {
+
+      function requiredKeys() {
+        return ['trackingNumber', 'patientName', 'pharmacyLocation', 'destination',
+                'item', 'priority', 'coldChain', 'notes', 'status',
+                'assignedDriverId', 'assignedDriverName', 'version',
+                'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'lastAuditId'];
+      }
+
+      function validTransition(from, to) {
+        return (from == 'draft' && to in ['pending_pickup', 'cancelled'])
+          || (from == 'pending_pickup' && to in ['out_for_delivery', 'cancelled'])
+          || (from == 'out_for_delivery' && to in ['completed', 'failed'])
+          || (from == 'failed' && to in ['pending_pickup', 'cancelled']);
+      }
+
+      function validDriverRef(d) {
+        return (d.assignedDriverId == null && d.assignedDriverName == null)
+          || (d.assignedDriverId is string
+              && d.assignedDriverName is string
+              && d.assignedDriverName.size() > 0
+              && d.assignedDriverName.size() <= 80
+              && get(profilePath(d.assignedDriverId)).data.role == 'driver'
+              && get(profilePath(d.assignedDriverId)).data.get('active', true) == true
+              && d.assignedDriverName
+                 == get(profilePath(d.assignedDriverId)).data.displayName);
+      }
+
+      function validFields(d) {
+        return d.trackingNumber is string && d.trackingNumber.size() > 0 && d.trackingNumber.size() <= 40
+          && d.patientName is string && d.patientName.size() > 0 && d.patientName.size() <= 120
+          && d.pharmacyLocation is string && d.pharmacyLocation.size() > 0 && d.pharmacyLocation.size() <= 120
+          && d.destination is string && d.destination.size() > 0 && d.destination.size() <= 300
+          && d.item is string && d.item.size() > 0 && d.item.size() <= 300
+          && d.priority in ['routine', 'urgent', 'emergency']
+          && d.status in ['draft', 'pending_pickup', 'out_for_delivery', 'completed', 'failed', 'cancelled']
+          && d.coldChain is bool
+          && (d.notes == null || (d.notes is string && d.notes.size() <= 1000))
+          && (d.get('failureReason', null) == null
+              || (d.failureReason is string && d.failureReason.size() <= 300))
+          && validDriverRef(d);
+      }
+
+      function dispatchPath() {
+        return /databases/$(database)/documents/dispatches/$(dispatchId);
+      }
+
+      function auditPath(auditId) {
+        return /databases/$(database)/documents/dispatches/$(dispatchId)/audit/$(auditId);
+      }
+
+      function createdAuditOk() {
+        let auditId = request.resource.data.lastAuditId;
+        return auditId is string
+          && existsAfter(auditPath(auditId))
+          && getAfter(auditPath(auditId)).data.type == 'created'
+          && getAfter(auditPath(auditId)).data.to == request.resource.data.status
+          && getAfter(auditPath(auditId)).data.version == request.resource.data.version
+          && getAfter(auditPath(auditId)).data.actorId == request.auth.uid
+          && getAfter(auditPath(auditId)).data.createdAt == request.time;
+      }
+
+      // Only audited status transitions or assignments may modify a dispatch.
+      function updatedAuditOk() {
+        let before = resource.data;
+        let after = request.resource.data;
+        let auditId = after.lastAuditId;
+        let audit = getAfter(auditPath(auditId)).data;
+        let changed = after.diff(before).affectedKeys();
+        return auditId is string
+          && existsAfter(auditPath(auditId))
+          && audit.version == after.version
+          && audit.actorId == request.auth.uid
+          && audit.createdAt == request.time
+          && (
+            (after.status != before.status
+              && audit.type == 'status_changed'
+              && audit.from == before.status
+              && audit.to == after.status
+              && changed.hasOnly(
+                   ['status', 'failureReason', 'version', 'updatedAt', 'updatedBy', 'lastAuditId']))
+            || (after.status == before.status
+              && audit.type == 'assigned'
+              && audit.from == before.assignedDriverName
+              && audit.to == after.assignedDriverName
+              && changed.hasOnly(
+                   ['assignedDriverId', 'assignedDriverName', 'version', 'updatedAt', 'updatedBy', 'lastAuditId']))
+          );
+      }
+
+      function createdStamped() {
+        return request.resource.data.updatedBy == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && createdAuditOk();
+      }
+
+      function updatedStamped() {
+        return request.resource.data.updatedBy == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && updatedAuditOk();
+      }
+
+      function staffUpdate() {
+        let before = resource.data;
+        let after = request.resource.data;
+        return isStaff()
+          && !(before.status in ['completed', 'cancelled'])
+          && !after.diff(before).affectedKeys().hasAny(['trackingNumber', 'createdAt', 'createdBy'])
+          && after.version == before.version + 1
+          && validFields(after)
+          && (after.status == before.status || validTransition(before.status, after.status))
+          && updatedStamped();
+      }
+
+      // Drivers may only move their own assigned dispatches forward.
+      function driverUpdate() {
+        let before = resource.data;
+        let after = request.resource.data;
+        return isDriver()
+          && before.assignedDriverId == request.auth.uid
+          && after.diff(before).affectedKeys().hasOnly(
+               ['status', 'failureReason', 'version', 'updatedAt', 'updatedBy', 'lastAuditId'])
+          && after.version == before.version + 1
+          && validFields(after)
+          && ((before.status == 'pending_pickup' && after.status == 'out_for_delivery')
+              || (before.status == 'out_for_delivery' && after.status in ['completed', 'failed']))
+          && (after.status != 'failed'
+              || (after.get('failureReason', null) is string
+                  && after.failureReason.size() > 0
+                  && after.failureReason.size() <= 300))
+          && updatedStamped();
+      }
+
+      allow read: if isStaff()
+        || (isDriver() && resource.data.assignedDriverId == request.auth.uid);
+
+      allow create: if isStaff()
+        && request.resource.data.keys().hasAll(requiredKeys())
+        && request.resource.data.keys().hasOnly(requiredKeys().concat(['failureReason']))
+        && request.resource.data.status in ['draft', 'pending_pickup']
+        && request.resource.data.version == 1
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && validFields(request.resource.data)
+        && createdStamped();
+
+      allow update: if staffUpdate() || driverUpdate();
+
+      // Dispatch records are never deleted; cancel them instead.
+      allow delete: if false;
+
+      // ---------- audit trail (append-only) ----------
+      match /audit/{eventId} {
+        function matchesParentWrite() {
+          let parent = getAfter(dispatchPath()).data;
+          let event = request.resource.data;
+          return parent.lastAuditId == eventId
+            && parent.version == event.version
+            && parent.updatedBy == request.auth.uid
+            && parent.updatedAt == request.time
+            && (
+              (event.type == 'created'
+                && parent.createdBy == request.auth.uid
+                && parent.createdAt == request.time
+                && parent.status == event.to)
+              || (event.type == 'status_changed' && parent.status == event.to)
+              || (event.type == 'assigned' && parent.assignedDriverName == event.to)
+            );
+        }
+
+        allow read: if isStaff()
+          || (isDriver()
+              && get(/databases/$(database)/documents/dispatches/$(dispatchId)).data.assignedDriverId
+                 == request.auth.uid);
+
+        allow create: if (isStaff() || isDriver())
+          && request.resource.data.keys().hasAll(['type', 'version', 'actorId', 'createdAt'])
+          && request.resource.data.keys().hasOnly(
+               ['type', 'from', 'to', 'note', 'version', 'actorId', 'actorName', 'actorRole', 'createdAt'])
+          && request.resource.data.type in ['created', 'status_changed', 'assigned']
+          && request.resource.data.version is int
+          && request.resource.data.actorId == request.auth.uid
+          && request.resource.data.actorRole == role()
+          && request.resource.data.createdAt == request.time
+          && matchesParentWrite();
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}
