@@ -7,6 +7,7 @@ import '../domain/auto_assigner.dart';
 import '../domain/dispatch.dart';
 import 'board_data.dart';
 import 'dispatch_widgets.dart';
+import 'new_dispatch_dialog.dart';
 
 /// Dialog on wide screens, bottom sheet on narrow ones. It reads from [data],
 /// so status changes made elsewhere show up live.
@@ -139,6 +140,18 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
     await _run(() => _service.assign(dispatch: d, driver: pick, actor: _actor));
   }
 
+  Future<void> _editDraft(Dispatch d) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) =>
+          NewDispatchDialog(service: _service, actor: _actor, draftToEdit: d),
+    );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Draft changes saved')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -205,6 +218,27 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
                   ),
                 ),
                 IconButton(
+                  tooltip: 'Refresh dispatch details',
+                  onPressed: _busy
+                      ? null
+                      : () => _run(() async {
+                          final refreshed = await widget.data.refreshDispatch(
+                            d.id,
+                          );
+                          if (refreshed == null) {
+                            throw StateError(
+                              'This dispatch is no longer available to your account.',
+                            );
+                          }
+                        }),
+                  icon: _busy
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh),
+                ),
+                IconButton(
                   tooltip: 'Close',
                   icon: const Icon(Icons.close),
                   onPressed: () => Navigator.of(context).maybePop(),
@@ -221,6 +255,13 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
                 if (d.coldChain) const ColdChainTag(),
               ],
             ),
+            if (_busy) ...[
+              const SizedBox(height: 12),
+              Semantics(
+                label: 'Updating dispatch',
+                child: LinearProgressIndicator(minHeight: 3),
+              ),
+            ],
             if (_error != null) ...[
               const SizedBox(height: 14),
               Container(
@@ -241,6 +282,14 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [for (final m in moves) moveButton(m)],
+              ),
+            ],
+            if (isStaff && d.status == DispatchStatus.draft) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _editDraft(d),
+                icon: const Icon(Icons.edit_outlined),
+                label: const Text('Edit draft details'),
               ),
             ],
             if (d.coldChain) ...[
@@ -266,32 +315,42 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
               ),
             ],
             _Section(
-              title: 'Patient and item',
+              title: 'Patient',
               children: [
                 _InfoRow(
                   icon: Icons.person_outline,
-                  label: 'Patient',
+                  label: 'Recipient',
                   value: d.patientName,
-                ),
-                _InfoRow(
-                  icon: Icons.medication_outlined,
-                  label: 'Item',
-                  value: d.item,
                 ),
               ],
             ),
             _Section(
-              title: 'Route',
+              title: 'Pickup',
               children: [
                 _InfoRow(
                   icon: Icons.storefront_outlined,
                   label: 'Pharmacy',
                   value: d.pharmacyLocation,
                 ),
+              ],
+            ),
+            _Section(
+              title: 'Destination',
+              children: [
                 _InfoRow(
                   icon: Icons.place_outlined,
                   label: 'Deliver to',
                   value: d.destination,
+                ),
+              ],
+            ),
+            _Section(
+              title: 'Medication and supplies',
+              children: [
+                _InfoRow(
+                  icon: Icons.medication_outlined,
+                  label: 'Items',
+                  value: d.item,
                 ),
               ],
             ),
@@ -325,8 +384,16 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
   }
 
   Widget _assignControls(Dispatch d) {
-    final drivers = widget.data.drivers.where((u) => u.active).toList()
-      ..sort((a, b) => a.displayName.compareTo(b.displayName));
+    final drivers =
+        widget.data.drivers.where((u) => u.active && u.onShift).toList()
+          ..sort((a, b) => a.displayName.compareTo(b.displayName));
+    final activeCounts = <String, int>{
+      for (final u in drivers)
+        u.uid: widget.data.dispatches
+            .where((x) => x.assignedDriverId == u.uid && x.status.isActive)
+            .length,
+    };
+    final isEmergency = d.priority == DispatchPriority.emergency;
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Wrap(
@@ -341,12 +408,20 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
               () => _service.assign(dispatch: d, driver: u, actor: _actor),
             ),
             itemBuilder: (_) => [
+              PopupMenuItem<AppUser>(
+                enabled: false,
+                child: Text(
+                  isEmergency
+                      ? 'On-shift drivers · emergency may exceed the limit'
+                      : 'On-shift drivers · routine/urgent limit ${AutoAssigner.maxActivePerDriver}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
               for (final u in drivers)
-                PopupMenuItem(
-                  value: u,
-                  child: Text(
-                    '${u.displayName}${u.onShift ? '' : ' (off shift)'}',
-                  ),
+                _driverMenuItem(
+                  driver: u,
+                  load: activeCounts[u.uid] ?? 0,
+                  allowOverCapacity: isEmergency || d.assignedDriverId == u.uid,
                 ),
             ],
             child: Chip(
@@ -354,7 +429,9 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
               label: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(drivers.isEmpty ? 'No drivers yet' : 'Choose driver'),
+                  Text(
+                    drivers.isEmpty ? 'No on-shift drivers' : 'Choose driver',
+                  ),
                   const Icon(Icons.arrow_drop_down, size: 20),
                 ],
               ),
@@ -366,6 +443,60 @@ class _DispatchDetailViewState extends State<DispatchDetailView> {
               icon: const Icon(Icons.auto_awesome_outlined, size: 18),
               label: const Text('Auto-assign'),
             ),
+          if (drivers.isNotEmpty)
+            SizedBox(
+              width: double.infinity,
+              child: Text(
+                'Workload is based on currently loaded dispatches. The server '
+                'applies the authoritative limit; emergency deliveries may '
+                'exceed it.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  PopupMenuItem<AppUser> _driverMenuItem({
+    required AppUser driver,
+    required int load,
+    required bool allowOverCapacity,
+  }) {
+    final atCap = !allowOverCapacity && load >= AutoAssigner.maxActivePerDriver;
+    return PopupMenuItem<AppUser>(
+      value: driver,
+      enabled: !atCap,
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 16,
+            child: Text(
+              driver.displayName.trim().isEmpty
+                  ? '?'
+                  : driver.displayName.trim()[0].toUpperCase(),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  driver.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  '$load/${AutoAssigner.maxActivePerDriver} active${atCap ? ' · At capacity' : ' · On shift'}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -437,6 +568,7 @@ class _Timeline extends StatelessWidget {
     'assigned' =>
       'Assigned to ${e.to ?? 'a driver'}'
           '${e.from == null ? '' : ' (was ${e.from})'}',
+    'details_updated' => 'Draft details updated',
     _ => 'Updated',
   };
 

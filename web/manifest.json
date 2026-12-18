@@ -1,11 +1,11 @@
 {
-    "name": "samplea",
-    "short_name": "samplea",
+    "name": "Care Dispatch",
+    "short_name": "Care Dispatch",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#F5F8F7",
+    "theme_color": "#087E78",
+    "description": "Coordinate pharmacy and medical supply deliveries.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

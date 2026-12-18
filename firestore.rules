@@ -52,6 +52,25 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
     }
 
+    function validProfileFields(data) {
+      return data.displayName is string
+        && data.displayName.size() > 0
+        && data.displayName.size() <= 80
+        && data.get('active', true) is bool
+        && data.get('onShift', false) is bool;
+    }
+
+    function userAdminAuditPath(uid, auditId) {
+      return /databases/$(database)/documents/users/$(uid)/admin_audit/$(auditId);
+    }
+
+    function profileValue(data, field) {
+      return field == 'role' ? data.role
+        : field == 'active' ? data.get('active', true)
+        : field == 'onShift' ? data.get('onShift', false)
+        : data.displayName;
+    }
+
     // ---------- users ----------
     match /users/{uid} {
       allow read: if verified() && (request.auth.uid == uid || isStaff());
@@ -71,15 +90,59 @@ service cloud.firestore {
         // Users may edit their own name and shift flag, never their role.
         (request.auth.uid == uid
           && onlyChanges(['displayName', 'onShift'])
-          && request.resource.data.get('onShift', false) is bool)
-        // Admins manage everyone else (not themselves).
+          && validProfileFields(request.resource.data))
+        // Admins manage one field at a time and must append a matching audit
+        // record in the same atomic write.
         || (isAdmin()
           && request.auth.uid != uid
-          && onlyChanges(['role', 'active', 'displayName', 'onShift'])
-          && request.resource.data.role in ['admin', 'dispatcher', 'driver', 'pending'])
+          && request.resource.data.role in ['admin', 'dispatcher', 'driver', 'pending']
+          && validProfileFields(request.resource.data)
+          && adminProfileUpdateAudited(uid))
       );
 
+      function adminProfileUpdateAudited(targetUid) {
+        let eventId = request.resource.data.get('lastAdminAuditId', null);
+        let eventPath = userAdminAuditPath(targetUid, eventId);
+        let event = getAfter(eventPath).data;
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return eventId is string
+          && changed.hasAny(['role', 'active', 'onShift', 'displayName'])
+          && event.type == 'profile_updated'
+          && event.targetUid == targetUid
+          && event.actorId == request.auth.uid
+          && event.actorRole == 'admin'
+          && event.field in ['role', 'active', 'onShift', 'displayName']
+          && changed.hasOnly([event.field, 'lastAdminAuditId'])
+          && event.before == profileValue(resource.data, event.field)
+          && event.after == profileValue(request.resource.data, event.field)
+          && event.createdAt == request.time
+          && existsAfter(eventPath);
+      }
+
       allow delete: if false;
+
+      match /admin_audit/{eventId} {
+        allow read: if isAdmin();
+
+        allow create: if isAdmin()
+          && request.resource.data.keys().hasAll([
+               'type', 'targetUid', 'actorId', 'actorName', 'actorRole',
+               'field', 'before', 'after', 'createdAt'])
+          && request.resource.data.keys().hasOnly([
+               'type', 'targetUid', 'actorId', 'actorName', 'actorRole',
+               'field', 'before', 'after', 'createdAt'])
+          && request.resource.data.type == 'profile_updated'
+          && request.resource.data.targetUid == uid
+          && request.resource.data.actorId == request.auth.uid
+          && request.resource.data.actorRole == 'admin'
+          && request.resource.data.actorName is string
+          && request.resource.data.actorName.size() <= 80
+          && request.resource.data.field in ['role', 'active', 'onShift', 'displayName']
+          && request.resource.data.createdAt == request.time
+          && getAfter(profilePath(uid)).data.lastAdminAuditId == eventId;
+
+        allow update, delete: if false;
+      }
     }
 
     // ---------- dispatches ----------
@@ -122,7 +185,10 @@ service cloud.firestore {
           && d.coldChain is bool
           && (d.notes == null || (d.notes is string && d.notes.size() <= 1000))
           && (d.get('failureReason', null) == null
-              || (d.failureReason is string && d.failureReason.size() <= 300))
+              || (d.status == 'failed'
+                  && d.failureReason is string
+                  && d.failureReason.size() > 0
+                  && d.failureReason.size() <= 300))
           && validDriverRef(d);
       }
 
@@ -145,7 +211,8 @@ service cloud.firestore {
           && getAfter(auditPath(auditId)).data.createdAt == request.time;
       }
 
-      // Only audited status transitions or assignments may modify a dispatch.
+      // Client writes are limited to draft corrections. Assignment, status,
+      // audit and capacity reservation writes are performed by Admin SDK code.
       function updatedAuditOk() {
         let before = resource.data;
         let after = request.resource.data;
@@ -157,20 +224,14 @@ service cloud.firestore {
           && audit.version == after.version
           && audit.actorId == request.auth.uid
           && audit.createdAt == request.time
-          && (
-            (after.status != before.status
-              && audit.type == 'status_changed'
+          && before.status == 'draft'
+              && after.status == 'draft'
+              && audit.type == 'details_updated'
               && audit.from == before.status
               && audit.to == after.status
               && changed.hasOnly(
-                   ['status', 'failureReason', 'version', 'updatedAt', 'updatedBy', 'lastAuditId']))
-            || (after.status == before.status
-              && audit.type == 'assigned'
-              && audit.from == before.assignedDriverName
-              && audit.to == after.assignedDriverName
-              && changed.hasOnly(
-                   ['assignedDriverId', 'assignedDriverName', 'version', 'updatedAt', 'updatedBy', 'lastAuditId']))
-          );
+                   ['patientName', 'pharmacyLocation', 'destination', 'item', 'priority',
+                    'coldChain', 'notes', 'version', 'updatedAt', 'updatedBy', 'lastAuditId']);
       }
 
       function createdStamped() {
@@ -189,30 +250,14 @@ service cloud.firestore {
         let before = resource.data;
         let after = request.resource.data;
         return isStaff()
-          && !(before.status in ['completed', 'cancelled'])
+          && before.status == 'draft'
+          && after.status == 'draft'
+          && after.assignedDriverId == before.assignedDriverId
+          && after.assignedDriverName == before.assignedDriverName
           && !after.diff(before).affectedKeys().hasAny(['trackingNumber', 'createdAt', 'createdBy'])
           && after.version == before.version + 1
           && validFields(after)
           && (after.status == before.status || validTransition(before.status, after.status))
-          && updatedStamped();
-      }
-
-      // Drivers may only move their own assigned dispatches forward.
-      function driverUpdate() {
-        let before = resource.data;
-        let after = request.resource.data;
-        return isDriver()
-          && before.assignedDriverId == request.auth.uid
-          && after.diff(before).affectedKeys().hasOnly(
-               ['status', 'failureReason', 'version', 'updatedAt', 'updatedBy', 'lastAuditId'])
-          && after.version == before.version + 1
-          && validFields(after)
-          && ((before.status == 'pending_pickup' && after.status == 'out_for_delivery')
-              || (before.status == 'out_for_delivery' && after.status in ['completed', 'failed']))
-          && (after.status != 'failed'
-              || (after.get('failureReason', null) is string
-                  && after.failureReason.size() > 0
-                  && after.failureReason.size() <= 300))
           && updatedStamped();
       }
 
@@ -223,13 +268,15 @@ service cloud.firestore {
         && request.resource.data.keys().hasAll(requiredKeys())
         && request.resource.data.keys().hasOnly(requiredKeys().concat(['failureReason']))
         && request.resource.data.status in ['draft', 'pending_pickup']
+        && request.resource.data.assignedDriverId == null
+        && request.resource.data.assignedDriverName == null
         && request.resource.data.version == 1
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.createdAt == request.time
         && validFields(request.resource.data)
         && createdStamped();
 
-      allow update: if staffUpdate() || driverUpdate();
+      allow update: if staffUpdate();
 
       // Dispatch records are never deleted; cancel them instead.
       allow delete: if false;
@@ -250,6 +297,11 @@ service cloud.firestore {
                 && parent.status == event.to)
               || (event.type == 'status_changed' && parent.status == event.to)
               || (event.type == 'assigned' && parent.assignedDriverName == event.to)
+              || (event.type == 'details_updated'
+                && parent.status == 'draft'
+                && get(dispatchPath()).data.status == 'draft'
+                && event.from == 'draft'
+                && event.to == 'draft')
             );
         }
 
@@ -262,11 +314,17 @@ service cloud.firestore {
           && request.resource.data.keys().hasAll(['type', 'version', 'actorId', 'createdAt'])
           && request.resource.data.keys().hasOnly(
                ['type', 'from', 'to', 'note', 'version', 'actorId', 'actorName', 'actorRole', 'createdAt'])
-          && request.resource.data.type in ['created', 'status_changed', 'assigned']
+          && request.resource.data.type in ['created', 'details_updated']
           && request.resource.data.version is int
           && request.resource.data.actorId == request.auth.uid
           && request.resource.data.actorRole == role()
           && request.resource.data.createdAt == request.time
+          && (request.resource.data.get('note', null) == null
+              || (request.resource.data.note is string
+                  && request.resource.data.note.size() <= 300))
+          && (request.resource.data.get('actorName', null) == null
+              || (request.resource.data.actorName is string
+                  && request.resource.data.actorName.size() <= 80))
           && matchesParentWrite();
 
         allow update, delete: if false;

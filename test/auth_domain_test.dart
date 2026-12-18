@@ -9,6 +9,16 @@ void main() {
     expect(UserRole.parse('admin'), UserRole.admin);
   });
 
+  test(
+    'only approved operational roles are staff and pending is restricted',
+    () {
+      expect(UserRole.admin.isStaff, isTrue);
+      expect(UserRole.dispatcher.isStaff, isTrue);
+      expect(UserRole.driver.isStaff, isFalse);
+      expect(UserRole.pending.isStaff, isFalse);
+    },
+  );
+
   test('validates email and registration password requirements', () {
     expect(Validators.email('dispatch@example.com'), isNull);
     expect(Validators.email('not-an-email'), isNotNull);

@@ -45,4 +45,58 @@ void main() {
       );
     });
   });
+
+  group('auth error diagnostics', () {
+    test(
+      'provides clear duplicate-email and invalid-email registration messages',
+      () {
+        expect(
+          AuthRepository.registerErrorMessage('email-already-in-use'),
+          contains('already exists'),
+        );
+        expect(
+          AuthRepository.registerErrorMessage('invalid-email'),
+          contains('valid email'),
+        );
+        expect(
+          AuthRepository.registerErrorMessage('operation-not-allowed'),
+          contains('not enabled'),
+        );
+      },
+    );
+
+    test('distinguishes sign-in configuration errors from bad credentials', () {
+      expect(
+        AuthRepository.signInErrorMessage('invalid-credential'),
+        'Incorrect email or password.',
+      );
+      expect(
+        AuthRepository.signInErrorMessage('user-disabled'),
+        contains('disabled'),
+      );
+      expect(
+        AuthRepository.signInErrorMessage('operation-not-allowed'),
+        contains('not enabled'),
+      );
+      expect(
+        AuthRepository.signInErrorMessage('internal-error'),
+        contains('error: internal-error'),
+      );
+    });
+
+    test('surfaces password reset format and delivery errors', () {
+      expect(
+        AuthRepository.passwordResetErrorMessage('invalid-email'),
+        contains('valid email'),
+      );
+      expect(
+        AuthRepository.passwordResetErrorMessage('too-many-requests'),
+        contains('Wait a few minutes'),
+      );
+      expect(
+        AuthRepository.passwordResetErrorMessage('network-request-failed'),
+        contains('Network error'),
+      );
+    });
+  });
 }

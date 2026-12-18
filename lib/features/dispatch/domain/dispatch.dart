@@ -73,6 +73,17 @@ enum DispatchStatus {
   bool get isActive => this == pendingPickup || this == outForDelivery;
 }
 
+/// Keeps failure notes attached only to failed records and validates their
+/// required length before a Firestore write is attempted.
+String? failureReasonForStatus(DispatchStatus status, String? reason) {
+  if (status != DispatchStatus.failed) return null;
+  final value = reason?.trim();
+  if (value == null || value.isEmpty || value.length > 300) {
+    throw StateError('Enter a failure reason of 1 to 300 characters.');
+  }
+  return value;
+}
+
 @immutable
 class Dispatch {
   const Dispatch({

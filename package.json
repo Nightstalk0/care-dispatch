@@ -1,5 +1,11 @@
 {
   "dependencies": {
     "firebase": "^13.5.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0"
+  },
+  "scripts": {
+    "test:rules": "node --test test/rules/firestore.rules.test.cjs"
   }
 }

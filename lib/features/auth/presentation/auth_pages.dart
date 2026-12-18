@@ -1,8 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../../core/firebase/firebase_config.dart';
+import '../../../core/theme/brand_wave.dart';
 import '../data/auth_repository.dart' show AuthFailure;
 import 'auth_controller.dart';
 
@@ -26,13 +29,19 @@ class AuthGate extends StatelessWidget {
       AuthStatus.pendingApproval => const PendingApprovalPage(),
       AuthStatus.ready => Builder(builder: signedIn),
     };
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => auth.userActivity(),
-      onPointerSignal: (_) => auth.userActivity(),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
-        child: KeyedSubtree(key: ValueKey(auth.status), child: page),
+    return Focus(
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent) auth.userActivity();
+        return KeyEventResult.ignored;
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => auth.userActivity(),
+        onPointerSignal: (_) => auth.userActivity(),
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 200),
+          child: KeyedSubtree(key: ValueKey(auth.status), child: page),
+        ),
       ),
     );
   }
@@ -96,7 +105,14 @@ class _AuthPageState extends State<AuthPage> {
   @override
   void initState() {
     super.initState();
-    _info = context.read<AuthController>().takeNotice();
+    final notice = context.read<AuthController>().takeNotice();
+    if (notice != null) {
+      if (notice.isError) {
+        _error = notice.text;
+      } else {
+        _info = notice.text;
+      }
+    }
   }
 
   @override
@@ -144,6 +160,12 @@ class _AuthPageState extends State<AuthPage> {
       }
     } on AuthFailure catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _error = 'Unable to complete request. Check your connection and try again.',
+        );
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -155,26 +177,73 @@ class _AuthPageState extends State<AuthPage> {
       body: LayoutBuilder(
         builder: (context, constraints) {
           final wide = constraints.maxWidth >= 900;
-          return Row(
-            children: [
-              if (wide) const Expanded(child: _BrandPanel()),
-              Expanded(
-                child: Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(24),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 420),
-                      child: _buildForm(context),
+          if (wide) {
+            return Row(
+              children: [
+                const Expanded(child: _BrandPanel()),
+                Expanded(
+                  child: Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(32),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 460),
+                        child: _formSurface(context),
+                      ),
                     ),
                   ),
                 ),
+              ],
+            );
+          }
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 500),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      height: 150,
+                      child: BrandWavePanel(
+                        child: Align(
+                          alignment: Alignment.bottomLeft,
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.local_pharmacy_outlined,
+                                color: Colors.white,
+                                size: 30,
+                              ),
+                              const SizedBox(width: 10),
+                              Text(
+                                'Care Dispatch',
+                                style: Theme.of(context).textTheme.titleLarge
+                                    ?.copyWith(color: Colors.white),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _formSurface(context),
+                  ],
+                ),
               ),
-            ],
+            ),
           );
         },
       ),
     );
   }
+
+  Widget _formSurface(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: _buildForm(context),
+    ),
+  );
 
   Widget _buildForm(BuildContext context) {
     final theme = Theme.of(context);
@@ -210,6 +279,7 @@ class _AuthPageState extends State<AuthPage> {
                 enabled: !_busy,
                 autofillHints: const [AutofillHints.name],
                 textCapitalization: TextCapitalization.words,
+                textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(labelText: 'Full name'),
                 validator: Validators.name,
               ),
@@ -220,8 +290,12 @@ class _AuthPageState extends State<AuthPage> {
               enabled: !_busy,
               autofillHints: const [AutofillHints.email],
               keyboardType: TextInputType.emailAddress,
+              textInputAction: _mode == _Mode.reset
+                  ? TextInputAction.done
+                  : TextInputAction.next,
               decoration: const InputDecoration(labelText: 'Email'),
               validator: Validators.email,
+              onFieldSubmitted: _mode == _Mode.reset ? (_) => _submit() : null,
             ),
             if (_mode != _Mode.reset) ...[
               const SizedBox(height: 14),
@@ -229,6 +303,9 @@ class _AuthPageState extends State<AuthPage> {
                 controller: _password,
                 enabled: !_busy,
                 obscureText: !_showPassword,
+                textInputAction: _mode == _Mode.register
+                    ? TextInputAction.next
+                    : TextInputAction.done,
                 autofillHints: [
                   _mode == _Mode.register
                       ? AutofillHints.newPassword
@@ -264,6 +341,7 @@ class _AuthPageState extends State<AuthPage> {
                 controller: _confirm,
                 enabled: !_busy,
                 obscureText: !_showPassword,
+                textInputAction: TextInputAction.done,
                 decoration: const InputDecoration(
                   labelText: 'Confirm password',
                 ),
@@ -352,34 +430,40 @@ class _BrandPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final onBrand = scheme.onPrimary;
-    return Container(
-      color: scheme.primary,
-      padding: const EdgeInsets.all(48),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.local_pharmacy_outlined, size: 40, color: onBrand),
-          const SizedBox(height: 20),
-          Text(
-            'Care Dispatch',
-            style: Theme.of(context).textTheme.displaySmall
-                ?.copyWith(color: onBrand, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 12),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Text(
-              'Coordinate medication and supply deliveries from pharmacy to door, '
-              'with every status change recorded.',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                color: onBrand.withValues(alpha: 0.9),
-                height: 1.4,
+    return Padding(
+      padding: const EdgeInsets.all(32),
+      child: BrandWavePanel(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              Icons.local_pharmacy_outlined,
+              size: 42,
+              color: scheme.onPrimary,
+            ),
+            const SizedBox(height: 20),
+            Text(
+              'Care Dispatch',
+              style: Theme.of(context).textTheme.displaySmall?.copyWith(
+                color: scheme.onPrimary,
+                fontWeight: FontWeight.w700,
               ),
             ),
-          ),
-        ],
+            const SizedBox(height: 12),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Text(
+                'Coordinate medication and supply deliveries from pharmacy to door, '
+                'with every status change recorded.',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  color: scheme.onPrimary.withValues(alpha: 0.92),
+                  height: 1.4,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -484,16 +568,27 @@ class _VerifyEmailPageState extends State<VerifyEmailPage> {
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthController>();
+    final email = auth.currentUserEmail;
     final message = _resending ? null : (_message ?? auth.verificationMessage);
     final messageIsError = _resending
         ? false
         : (_message != null
               ? _messageIsError
               : auth.verificationMessageIsError);
+    final bodyText = StringBuffer(
+      email == null || email.isEmpty
+          ? 'A verified email is required to continue. Request a verification link, open it, then return here.'
+          : 'A verification link is required for $email. Open the link, then return here.',
+    );
+    if (FirebaseConfig.useEmulators) {
+      bodyText.write(
+        '\n\nEmulator mode is active: check the Firebase Auth Emulator UI or terminal logs for the verification link.',
+      );
+    }
     return _CenteredCard(
       icon: Icons.mark_email_unread_outlined,
       title: 'Verify your email',
-      body: 'A verified email is required to continue. Request a verification link, open it, then return here.',
+      body: bodyText.toString(),
       message: message,
       messageError: messageIsError,
       actions: [
@@ -589,14 +684,32 @@ class _CenteredCard extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Icon(icon, size: 44, color: theme.colorScheme.primary),
-                const SizedBox(height: 16),
-                Text(
-                  title,
-                  style: theme.textTheme.headlineSmall,
-                  textAlign: TextAlign.center,
+                Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SizedBox(
+                      height: 96,
+                      child: BrandWavePanel(
+                        child: Row(
+                          children: [
+                            Icon(icon, size: 34, color: Colors.white),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Text(
+                                title,
+                                style: theme.textTheme.titleLarge?.copyWith(
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 16),
                 Text(
                   body,
                   style: theme.textTheme.bodyMedium,

@@ -40,3 +40,21 @@ class AppUser {
     onShift: data['onShift'] as bool? ?? false,
   );
 }
+
+class AdminProfileAudit {
+  const AdminProfileAudit({
+    required this.id,
+    required this.actorName,
+    required this.field,
+    required this.before,
+    required this.after,
+    this.createdAt,
+  });
+
+  final String id;
+  final String actorName;
+  final String field;
+  final Object? before;
+  final Object? after;
+  final DateTime? createdAt;
+}

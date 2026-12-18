@@ -33,6 +33,7 @@ class AuthController extends ChangeNotifier {
       _onUser,
       onError: (Object _) => _forceSignOut(
         'We could not verify your session. Please sign in again.',
+        isError: true,
       ),
     );
   }
@@ -44,11 +45,13 @@ class AuthController extends ChangeNotifier {
   AuthStatus _status = AuthStatus.loading;
   AppUser? _profile;
   String? _notice;
+  bool _noticeIsError = false;
   String? _verificationMessage;
   bool _verificationMessageIsError = false;
   bool _verificationRequestInProgress = false;
   String? _lastUid;
   bool _lastVerified = false;
+  bool _attemptedProfileRecovery = false;
 
   int _failedAttempts = 0;
   DateTime? _lockedUntil;
@@ -61,15 +64,19 @@ class AuthController extends ChangeNotifier {
 
   AuthStatus get status => _status;
   AppUser? get profile => _profile;
+  String? get currentUserEmail => _repo.currentUserEmail;
   String? get verificationMessage => _verificationMessage;
   bool get verificationMessageIsError => _verificationMessageIsError;
   bool get verificationRequestInProgress => _verificationRequestInProgress;
 
   /// One-time message for the login screen (for example "signed out after inactivity").
-  String? takeNotice() {
+  ({String text, bool isError})? takeNotice() {
     final n = _notice;
+    if (n == null) return null;
+    final err = _noticeIsError;
     _notice = null;
-    return n;
+    _noticeIsError = false;
+    return (text: n, isError: err);
   }
 
   // ---- Session lifecycle ----------------------------------------------------
@@ -86,6 +93,7 @@ class AuthController extends ChangeNotifier {
     if (uid != _lastUid) {
       _verificationMessage = null;
       _verificationMessageIsError = false;
+      _attemptedProfileRecovery = false;
     }
     _lastUid = uid;
     _lastVerified = verified;
@@ -119,8 +127,38 @@ class AuthController extends ChangeNotifier {
         }
         _sessionTimer = Timer(remaining, () => _forceSignOut(expired));
       }
-    } on FirebaseAuthException {
-      await _forceSignOut(expired);
+    } on FirebaseAuthException catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'Care Dispatch session refresh failed: code=${e.code}, '
+          'message=${e.message ?? '(no message)'}',
+        );
+      }
+      final msg = e.code == 'network-request-failed'
+          ? 'Network error while verifying your session. Check your connection and sign in again.'
+          : expired;
+      await _forceSignOut(msg, isError: e.code == 'network-request-failed');
+      return;
+    } on FirebaseException catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'Care Dispatch session Firebase error: service=${e.plugin}, '
+          'code=${e.code}, message=${e.message ?? '(no message)'}',
+        );
+      }
+      await _forceSignOut(
+        'Could not verify your session (${e.code}). Please sign in again.',
+        isError: true,
+      );
+      return;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('Care Dispatch unexpected session error: $e');
+      }
+      await _forceSignOut(
+        'We could not verify your session. Please sign in again.',
+        isError: true,
+      );
       return;
     }
 
@@ -128,20 +166,57 @@ class AuthController extends ChangeNotifier {
         .profile(user.uid)
         .listen(
           _onProfile,
-          onError: (Object _) => _forceSignOut(
-            'We could not load your account. Please sign in again.',
-          ),
+          onError: (Object e) {
+            if (kDebugMode) {
+              debugPrint('Care Dispatch profile stream error: $e');
+            }
+            _forceSignOut(
+              'We could not load your account profile. Check your connection and sign in again.',
+              isError: true,
+            );
+          },
         );
   }
 
-  void _onProfile(AppUser? p) {
+  Future<void> _onProfile(AppUser? p) async {
+    if (p == null) {
+      if (!_attemptedProfileRecovery) {
+        _attemptedProfileRecovery = true;
+        try {
+          final created = await _repo.ensurePendingProfileIfMissing();
+          if (created) {
+            // The Firestore snapshots stream will emit the newly created profile.
+            return;
+          }
+        } on FirebaseException catch (e) {
+          if (kDebugMode) {
+            debugPrint(
+              'Care Dispatch profile recovery failed: '
+              'service=${e.plugin}, code=${e.code}',
+            );
+          }
+          await _forceSignOut(
+            'Your account profile is missing and could not be created '
+            'automatically (${e.code}). Contact your administrator.',
+            isError: true,
+          );
+          return;
+        }
+      }
+      _profile = null;
+      _idleTimer?.cancel();
+      _setStatus(AuthStatus.pendingApproval);
+      return;
+    }
+
     _profile = p;
-    if (p == null || p.role == UserRole.pending) {
+    if (p.role == UserRole.pending) {
       _idleTimer?.cancel();
       _setStatus(AuthStatus.pendingApproval);
     } else if (!p.active) {
-      _forceSignOut(
+      await _forceSignOut(
         'This account has been deactivated. Contact your administrator.',
+        isError: true,
       );
     } else {
       _setStatus(AuthStatus.ready);
@@ -154,12 +229,15 @@ class AuthController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _forceSignOut(String message) async {
+  Future<void> _forceSignOut(String message, {bool isError = false}) async {
     _notice = message;
+    _noticeIsError = isError;
     try {
       await _repo.signOut();
     } catch (_) {
-      // The stream will still report signed-out if this worked.
+      // Ensure we never remain stuck on loading if signOut fails.
+      _profile = null;
+      _setStatus(AuthStatus.signedOut);
     }
   }
 
@@ -220,7 +298,7 @@ class AuthController extends ChangeNotifier {
       _verificationMessageIsError = true;
     } on PartialRegistrationFailure catch (e) {
       // Do not delete the Auth account. Sign out and surface a recovery notice.
-      await _forceSignOut(e.message);
+      await _forceSignOut(e.message, isError: true);
     } finally {
       _verificationRequestInProgress = false;
       notifyListeners();
@@ -252,6 +330,7 @@ class AuthController extends ChangeNotifier {
 
   Future<void> signOut() async {
     _notice = null;
+    _noticeIsError = false;
     await _repo.signOut();
   }
 

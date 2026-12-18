@@ -69,10 +69,13 @@ class _Pill extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.appColors.tone(tone);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.medium,
+        vertical: AppSpacing.xSmall,
+      ),
       decoration: BoxDecoration(
         color: c.bg,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(AppRadii.pill),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -89,10 +92,14 @@ class _Pill extends StatelessWidget {
             Icon(icon, size: 14, color: c.fg),
             const SizedBox(width: 4),
           ],
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium
-                ?.copyWith(color: c.fg, fontWeight: FontWeight.w600),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(color: c.fg, fontWeight: FontWeight.w600),
+            ),
           ),
         ],
       ),
@@ -250,7 +257,7 @@ class MetricCard extends StatelessWidget {
     final c = context.appColors.tone(tone);
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.all(AppSpacing.large),
         child: Row(
           children: [
             Container(
@@ -258,7 +265,7 @@ class MetricCard extends StatelessWidget {
               height: 42,
               decoration: BoxDecoration(
                 color: c.bg,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(AppRadii.small),
               ),
               child: Icon(icon, color: c.fg, size: 21),
             ),
@@ -362,10 +369,12 @@ class _DispatchFilterBarState extends State<DispatchFilterBar> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             for (final s in const [
+              DispatchStatus.draft,
               DispatchStatus.pendingPickup,
               DispatchStatus.outForDelivery,
               DispatchStatus.completed,
               DispatchStatus.failed,
+              DispatchStatus.cancelled,
             ])
               FilterChip(
                 label: Text(s.label),
@@ -454,7 +463,7 @@ class DispatchCard extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(AppSpacing.large),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -463,7 +472,7 @@ class DispatchCard extends StatelessWidget {
                 height: 40,
                 decoration: BoxDecoration(
                   color: tone.bg,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(AppRadii.small),
                 ),
                 child: Icon(
                   d.coldChain ? Icons.ac_unit : Icons.medication_outlined,
@@ -532,7 +541,13 @@ class DispatchCard extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Text(relativeTime(d.createdAt), style: muted),
+                  Tooltip(
+                    message: 'Last updated',
+                    child: Text(
+                      relativeTime(d.updatedAt ?? d.createdAt),
+                      style: muted,
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   Icon(Icons.chevron_right, color: colors.mutedText),
                 ],
